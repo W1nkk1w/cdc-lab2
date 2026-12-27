@@ -12,6 +12,11 @@ NODE_ID = os.environ["NODE_ID"]
 PEERS = {addr.split(":")[0]: addr for addr in os.environ["PEERS"].split(",") if addr}
 
 
+def covers(current, required):
+    """An absent component counts as zero."""
+    return all(current.get(peer, 0) >= value for peer, value in required.items())
+
+
 def send_loop(address, outbox):
     """One FIFO worker per destination. A retry keeps its original sequence number."""
     for seq in count(1):
@@ -40,6 +45,8 @@ class Node:
         self.lamport = 0
         self.vc = {NODE_ID: 0}
         self.log = []
+        self.seen = {}  # Delivered messages per author, not the number of clock events.
+        self.pending = []
 
     def start_workers(self):
         for peer, address in PEERS.items():
@@ -54,16 +61,32 @@ class Node:
         self.lamport += 1
         self.vc[NODE_ID] += 1
         message = {"text": text, "from": NODE_ID, "lamport": self.lamport,
-                   "vc": self.vc.copy()}
-        self.log.append(message)
+                   "vc": self.vc.copy(), "seen": self.seen.copy()}
+        self.show(message)
         self.broadcast("chat", message)
+        self.drain_pending()
+
+    def show(self, message):
+        author = message["from"]
+        self.log.append(message)
+        self.seen[author] = self.seen.get(author, 0) + 1
+
+    def drain_pending(self):
+        # One delivery may unlock an earlier arrival. Only visible messages tick the clocks.
+        while self.pending:
+            for i, message in enumerate(self.pending):
+                if covers(self.seen, message["seen"]):
+                    self.receive_chat(self.pending.pop(i))
+                    break
+            else:
+                return
 
     def receive_chat(self, message):
         self.lamport = max(self.lamport, message["lamport"]) + 1
         for peer, value in message["vc"].items():
             self.vc[peer] = max(self.vc.get(peer, 0), value)
         self.vc[NODE_ID] += 1
-        self.log.append(message)
+        self.show(message)
 
     def deliver(self, packet):
         sender, seq = packet["sender"], packet["seq"]
@@ -76,7 +99,8 @@ class Node:
 
         kind, data = packet["kind"], packet["data"]
         if kind == "chat":
-            self.receive_chat(data)
+            self.pending.append(data)
+            self.drain_pending()
         else:
             return 400, {"error": "unknown packet type"}
         self.received[sender] = seq

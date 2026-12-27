@@ -38,6 +38,7 @@ class Node:
         self.outboxes = {peer: Queue() for peer in PEERS}
         self.received = {peer: 0 for peer in PEERS}
         self.lamport = 0
+        self.vc = {NODE_ID: 0}
         self.log = []
 
     def start_workers(self):
@@ -51,12 +52,17 @@ class Node:
 
     def say(self, text):
         self.lamport += 1
-        message = {"text": text, "from": NODE_ID, "lamport": self.lamport}
+        self.vc[NODE_ID] += 1
+        message = {"text": text, "from": NODE_ID, "lamport": self.lamport,
+                   "vc": self.vc.copy()}
         self.log.append(message)
         self.broadcast("chat", message)
 
     def receive_chat(self, message):
         self.lamport = max(self.lamport, message["lamport"]) + 1
+        for peer, value in message["vc"].items():
+            self.vc[peer] = max(self.vc.get(peer, 0), value)
+        self.vc[NODE_ID] += 1
         self.log.append(message)
 
     def deliver(self, packet):

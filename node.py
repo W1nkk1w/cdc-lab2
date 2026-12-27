@@ -7,6 +7,7 @@ from http.client import HTTPConnection, HTTPException
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from itertools import count
 from queue import Queue
+from urllib.parse import unquote, urlsplit
 
 NODE_ID = os.environ["NODE_ID"]
 PEERS = {addr.split(":")[0]: addr for addr in os.environ["PEERS"].split(",") if addr}
@@ -37,6 +38,30 @@ def send_loop(address, outbox):
             time.sleep(0.1)
 
 
+class Store:
+    """Keep all concurrent versions. These clocks count writes to just one key."""
+    def __init__(self):
+        self.versions = {}
+        self.last_write = {}
+
+    def write(self, key, value, context):
+        # The client may have seen only some of our versions. Preserve that distinction.
+        vc = context.copy()
+        vc[NODE_ID] = max(context.get(NODE_ID, 0), self.last_write.get(key, 0)) + 1
+        version = {"value": value, "vc": vc}
+        self.merge(key, version)
+        return version
+
+    def merge(self, key, version):
+        vc = version["vc"]
+        old = self.versions.get(key, [])
+        if any(covers(v["vc"], vc) for v in old):
+            return  # A duplicate or an old version arriving after its replacement.
+        remaining = [v for v in old if not covers(vc, v["vc"])]
+        self.versions[key] = remaining + [version]
+        self.last_write[key] = max(self.last_write.get(key, 0), vc.get(NODE_ID, 0))
+
+
 class Node:
     def __init__(self):
         self.lock = threading.Lock()
@@ -47,6 +72,7 @@ class Node:
         self.log = []
         self.seen = {}  # Delivered messages per author, not the number of clock events.
         self.pending = []
+        self.store = Store()
 
     def start_workers(self):
         for peer, address in PEERS.items():
@@ -101,6 +127,8 @@ class Node:
         if kind == "chat":
             self.pending.append(data)
             self.drain_pending()
+        elif kind == "write":
+            self.store.merge(data["key"], data["version"])
         else:
             return 400, {"error": "unknown packet type"}
         self.received[sender] = seq
@@ -108,6 +136,20 @@ class Node:
 
     def request(self, method, path, body):
         # Called under the node lock. Only enqueue outgoing packets here, never wait for IO.
+        if path.startswith("/kv/") and len(path) > 4:
+            key = unquote(path[4:])
+            if method == "GET":
+                return 200, {"versions": self.store.versions.get(key, [])}
+            if method == "PUT":
+                context = body.get("context", {})
+                if not isinstance(context, dict) or any(
+                    type(v) is not int or v < 0 for v in context.values()
+                ):
+                    return 400, {"error": "invalid context"}
+                version = self.store.write(key, body["value"], context)
+                self.broadcast("write", {"key": key, "version": version})
+                return 200, version
+
         if method == "GET":
             if path == "/health":
                 return 200, {"node": NODE_ID}
@@ -134,7 +176,7 @@ class Handler(BaseHTTPRequestHandler):
             if not isinstance(body, dict):
                 raise ValueError
             with node.lock:
-                status, result = node.request(self.command, self.path, body)
+                status, result = node.request(self.command, urlsplit(self.path).path, body)
         except (KeyError, ValueError, TypeError):
             status, result = 400, {"error": "invalid request"}
 

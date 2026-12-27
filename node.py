@@ -8,6 +8,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from itertools import count
 from queue import Queue
 from urllib.parse import unquote, urlsplit
+from uuid import uuid4
 
 NODE_ID = os.environ["NODE_ID"]
 PEERS = {addr.split(":")[0]: addr for addr in os.environ["PEERS"].split(",") if addr}
@@ -62,6 +63,18 @@ class Store:
         self.last_write[key] = max(self.last_write.get(key, 0), vc.get(NODE_ID, 0))
 
 
+class Snapshot:
+    """A local Chandy-Lamport recording, independent of other snapshots."""
+    def __init__(self, balance):
+        self.balance = balance
+        self.open_channels = set(PEERS)
+        self.in_flight = {peer: [] for peer in PEERS}
+
+    def result(self):
+        return {"done": not self.open_channels, "balance": self.balance,
+                "in_flight": {p: amounts.copy() for p, amounts in self.in_flight.items()}}
+
+
 class Node:
     def __init__(self):
         self.lock = threading.Lock()
@@ -73,6 +86,8 @@ class Node:
         self.seen = {}  # Delivered messages per author, not the number of clock events.
         self.pending = []
         self.store = Store()
+        self.balance = 1000
+        self.snapshots = {}
 
     def start_workers(self):
         for peer, address in PEERS.items():
@@ -114,6 +129,23 @@ class Node:
         self.vc[NODE_ID] += 1
         self.show(message)
 
+    def record(self, sid):
+        # The lock keeps future transfers behind the marker on every outgoing queue.
+        self.snapshots[sid] = Snapshot(self.balance)
+        self.broadcast("marker", sid)
+
+    def receive_marker(self, sender, sid):
+        if sid not in self.snapshots:
+            self.record(sid)
+        # The channel of the first marker is empty. Later markers finish other channels.
+        self.snapshots[sid].open_channels.discard(sender)
+
+    def receive_money(self, sender, amount):
+        self.balance += amount
+        for snapshot in self.snapshots.values():
+            if sender in snapshot.open_channels:
+                snapshot.in_flight[sender].append(amount)
+
     def deliver(self, packet):
         sender, seq = packet["sender"], packet["seq"]
         if sender not in PEERS or type(seq) is not int or seq < 1:
@@ -129,6 +161,10 @@ class Node:
             self.drain_pending()
         elif kind == "write":
             self.store.merge(data["key"], data["version"])
+        elif kind == "transfer":
+            self.receive_money(sender, data)
+        elif kind == "marker":
+            self.receive_marker(sender, data)
         else:
             return 400, {"error": "unknown packet type"}
         self.received[sender] = seq
@@ -155,6 +191,13 @@ class Node:
                 return 200, {"node": NODE_ID}
             if path == "/log":
                 return 200, {"messages": self.log.copy()}
+            if path == "/balance":
+                return 200, {"balance": self.balance}
+            if path.startswith("/snapshot/"):
+                snapshot = self.snapshots.get(path.removeprefix("/snapshot/"))
+                if snapshot is None:
+                    return 404, {"error": "unknown snapshot"}
+                return 200, snapshot.result()
         if method == "POST":
             if path == "/say":
                 if not isinstance(body.get("text"), str):
@@ -163,6 +206,17 @@ class Node:
                 return 200, {}
             if path == "/deliver":
                 return self.deliver(body)
+            if path == "/transfer":
+                target, amount = body["to"], body["amount"]
+                if target not in PEERS or type(amount) is not int or not 0 < amount <= self.balance:
+                    return 400, {"error": "invalid destination or amount"}
+                self.balance -= amount
+                self.outboxes[target].put(("transfer", amount))
+                return 200, {}
+            if path == "/snapshot":
+                sid = uuid4().hex
+                self.record(sid)
+                return 200, {"id": sid}
         return 404, {"error": "not found"}
 
 
